@@ -6,14 +6,12 @@ import asyncio
 import html
 import json
 import logging
-import math
 import os
 import random
 import re
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
-from io import BytesIO
 from typing import Any, Dict, List, Optional
 
 try:
@@ -23,9 +21,6 @@ except ImportError:
     pass
 
 from telegram import (
-    BotCommand,
-    BotCommandScopeAllGroupChats,
-    BotCommandScopeAllPrivateChats,
     ChatPermissions,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -36,9 +31,7 @@ from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 
 from telegram.ext import (
     Application,
-    ApplicationHandlerStop,
     CallbackQueryHandler,
-    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -53,6 +46,7 @@ DB_PATH = os.getenv("DB_PATH", "fusion_v5.db")
 BOT_VERSION = "5.0.0-ultimate"
 LOG = logging.getLogger("fusion_v5")
 
+# Aapki Telegram User ID
 OWNER_ID = 5491630653
 
 NO_PERM_MSG = "ABE LODE TERI MA NE BHI KABHI SPAM KRA HAI 😂😂"
@@ -79,11 +73,6 @@ active_raids: Dict[str, asyncio.Task] = {}
 snipe_cache: Dict[int, dict] = {}
 raid_stats = {"total_raids": 0, "top_raiders": {}}
 flood_tracker: Dict[str, List[float]] = {}
-pending_captcha: Dict[int, str] = {}
-captcha_enabled: Dict[int, bool] = {}
-welcome_enabled: Dict[int, bool] = {}
-welcome_text: Dict[int, str] = {}
-badwords: Dict[int, set] = {}
 
 # ---------------------------------------------------------------------------
 # DATABASE
@@ -147,7 +136,7 @@ def now_ts() -> int:
 
 async def safe_send(bot, chat_id, text, **kwargs):
     """Anti-429 retry system."""
-    for attempt in range(3):
+    for _ in range(3):
         try:
             await asyncio.sleep(random.uniform(0.03, 0.08))
             return await bot.send_message(chat_id, text, **kwargs)
@@ -226,7 +215,6 @@ async def resolve_target(context, chat_id, args, reply_msg):
     return None, remaining
 
 def parse_duration(s: str) -> Optional[int]:
-    """Parse 1h, 10m, 1d -> seconds."""
     m = re.match(r"^(\d+)([smhd])$", s.lower())
     if not m:
         return None
@@ -299,7 +287,57 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_send(context.bot, chat_id, START_TEXT, parse_mode="HTML", reply_markup=kb)
 
 # ---------------------------------------------------------------------------
-# COMMAND HANDLERS
+# CALLBACK HANDLER
+# ---------------------------------------------------------------------------
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    data = query.data
+
+    help_map = {
+        "help_tong": "🔹 <b>/tong</b>\nReply karke: <code>/tong 2 hello</code>\nYa: <code>/tong 5 @user Hello</code>",
+        "help_pinki": "🔹 <b>/Pinki</b>\nUsage: <code>/Pinki 20 hello dosto</code>",
+        "help_lunda": "🔹 <b>/Lunda</b>\nReply + <code>/Lunda 20</code>\nYa: <code>/Lunda 20 @user</code>",
+        "help_stapall": "⛔ <b>/Stapall</b>\nOwner ya permission wale hi chala sakte hain.",
+        "help_givepawers": "🛡 <b>/Givepawers</b>\nOwner/Admin: <code>/Givepawers @username [1h]</code>",
+        "help_fokperm": "🚫 <b>/Fokperm</b>\nOwner/Admin: <code>/Fokperm @username</code>",
+    }
+
+    if data in help_map:
+        await query.edit_message_text(
+            help_map[data], parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_start")]])
+        )
+        return
+
+    if data == "back_start":
+        await query.edit_message_text(START_TEXT, parse_mode="HTML", reply_markup=start_keyboard())
+        return
+
+    if data == "adminpanel":
+        kb = [
+            [InlineKeyboardButton("📊 Stats", callback_data="stats"),
+             InlineKeyboardButton("📋 Raid List", callback_data="raidlist")],
+        ]
+        await query.edit_message_text("🛠 <b>Admin Panel</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
+        return
+
+    if data == "stats":
+        text = f"<b>Fusion Stats</b>\nTotal Raids: <b>{raid_stats['total_raids']}</b>\nActive: <b>{len(active_raids)}</b>\nVersion: <b>{BOT_VERSION}</b>"
+        await query.edit_message_text(text, parse_mode="HTML")
+        return
+
+    if data == "raidlist":
+        if not active_raids:
+            await query.edit_message_text("Koi active raid nahi hai.")
+        else:
+            lines = ["<b>Active Raids:</b>"] + [f"• <code>{k}</code>" for k in active_raids.keys()]
+            await query.edit_message_text("\n".join(lines), parse_mode="HTML")
+        return
+
+# ---------------------------------------------------------------------------
+# RAID COMMANDS
 # ---------------------------------------------------------------------------
 
 async def cmd_tong(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -342,7 +380,6 @@ async def cmd_tong(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     active_raids[key] = asyncio.create_task(loop())
     raid_stats["total_raids"] += 1
-    raid_stats["top_raiders"][update.effective_user.id] = raid_stats["top_raiders"].get(update.effective_user.id, 0) + 1
     await msg.reply_text(f"Raid started for {target.full_name} ({count} msgs)")
 
 async def cmd_pinki(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -538,23 +575,17 @@ async def cmd_adminpanel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("Sirf admin ke liye.")
         return
     kb = [
-        [InlineKeyboardButton("🔇 Mute Settings", callback_data="panel_mute"),
-         InlineKeyboardButton("🚫 Ban Settings", callback_data="panel_ban")],
-        [InlineKeyboardButton("🌊 AntiFlood Toggle", callback_data="panel_flood"),
-         InlineKeyboardButton("🛡 Captcha Toggle", callback_data="panel_captcha")],
-        [InlineKeyboardButton("👋 Welcome Toggle", callback_data="panel_welcome"),
-         InlineKeyboardButton("📊 Stats", callback_data="stats")],
+        [InlineKeyboardButton("📊 Stats", callback_data="stats"),
+         InlineKeyboardButton("📋 Raid List", callback_data="raidlist")],
     ]
     await update.effective_message.reply_text("🛠 <b>Admin Panel</b>", parse_mode="HTML", reply_markup=InlineKeyboardMarkup(kb))
 
 # ---------------------------------------------------------------------------
-# GROUP MANAGEMENT COMMANDS
+# GROUP MANAGEMENT
 # ---------------------------------------------------------------------------
 
 async def cmd_warn(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.effective_chat:
-        return
-    if not (await is_group_admin(update, context)):
+    if not update.effective_chat or not await is_group_admin(update, context):
         return
     target, _ = await resolve_target(context, update.effective_chat.id, list(context.args or []), update.effective_message.reply_to_message)
     if not target:
@@ -644,7 +675,7 @@ async def cmd_purge(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat or not await is_group_admin(update, context):
         return
     if not update.effective_message.reply_to_message:
-        await update.effective_message.reply_text("Reply to the first message to purge.")
+        await update.effective_message.reply_text("REPLY TO THE FIRST MESSAGE TO PURGE.")
         return
     start_id = update.effective_message.reply_to_message.message_id
     end_id = update.effective_message.message_id
@@ -719,4 +750,101 @@ async def cmd_ghostraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
             break
     await update.effective_message.reply_text(f"👻 Ghost raid started for {target.full_name} ({count} msgs).")
     async def loop():
-        for i in range(count
+        try:
+            for i in range(count):
+                tag = f'<a href="tg://user?id={target.id}">{target.first_name}</a>'
+                msg = await safe_send(context.bot, update.effective_chat.id, f"👻 GHOST {i+1} {tag}", parse_mode="HTML")
+                if not msg:
+                    break
+                await asyncio.sleep(10)
+                try:
+                    await context.bot.delete_message(update.effective_chat.id, msg.message_id)
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            pass
+    asyncio.create_task(loop())
+
+async def cmd_tagall(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.effective_chat or not await is_group_admin(update, context):
+        return
+    chat_id = update.effective_chat.id
+    try:
+        admins = await context.bot.get_chat_administrators(chat_id)
+        tags = " ".join([f'<a href="tg://user?id={a.user.id}">{a.user.first_name}</a>' for a in admins[:10]])
+        await safe_send(context.bot, chat_id, f"📢 {tags}", parse_mode="HTML")
+    except Exception as e:
+        await update.effective_message.reply_text(f"Error: {e}")
+
+# ---------------------------------------------------------------------------
+# ERROR HANDLER & SNIPE TRACKER
+# ---------------------------------------------------------------------------
+
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    LOG.error(f"Exception: {context.error}")
+    if OWNER_ID:
+        try:
+            await context.bot.send_message(OWNER_ID, f"⚠️ Bot Error:\n<code>{context.error}</code>", parse_mode="HTML")
+        except Exception:
+            pass
+
+async def track_deletes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Message delete hone par snipe cache update karna (basic)
+    if update.message and update.message.text:
+        pass
+
+# ---------------------------------------------------------------------------
+# MAIN
+# ---------------------------------------------------------------------------
+
+def main():
+    init_db()
+    logging.basicConfig(level=logging.INFO)
+
+    token = os.getenv("BOT_TOKEN")
+    if not token:
+        raise ValueError("BOT_TOKEN environment variable not set")
+
+    application = Application.builder().token(token).build()
+
+    # Basic + Raid
+    application.add_handler(CommandHandler("start", cmd_start))
+    application.add_handler(CommandHandler("tong", cmd_tong))
+    application.add_handler(CommandHandler("Pinki", cmd_pinki))
+    application.add_handler(CommandHandler("Lunda", cmd_lunda))
+    application.add_handler(CommandHandler("Stapall", cmd_stapall))
+    application.add_handler(CommandHandler("raidstop", cmd_raidstop))
+    application.add_handler(CommandHandler("Givepawers", cmd_givepawers))
+    application.add_handler(CommandHandler("Fokperm", cmd_fokperm))
+    application.add_handler(CommandHandler("GlobalGive", cmd_globalgive))
+    application.add_handler(CommandHandler("GlobalRemove", cmd_globalremove))
+
+    # Info / Stats / Panel
+    application.add_handler(CommandHandler("raidlist", cmd_raidlist))
+    application.add_handler(CommandHandler("stats", cmd_stats))
+    application.add_handler(CommandHandler("adminpanel", cmd_adminpanel))
+    application.add_handler(CommandHandler("info", cmd_info))
+
+    # Group Management
+    application.add_handler(CommandHandler("warn", cmd_warn))
+    application.add_handler(CommandHandler("mute", cmd_mute))
+    application.add_handler(CommandHandler("ban", cmd_ban))
+    application.add_handler(CommandHandler("unban", cmd_unban))
+    application.add_handler(CommandHandler("pin", cmd_pin))
+    application.add_handler(CommandHandler("del", cmd_del))
+    application.add_handler(CommandHandler("purge", cmd_purge))
+    application.add_handler(CommandHandler("snipe", cmd_snipe))
+    application.add_handler(CommandHandler("tagall", cmd_tagall))
+
+    # Advanced Raid
+    application.add_handler(CommandHandler("schedule", cmd_schedule))
+    application.add_handler(CommandHandler("ghostraid", cmd_ghostraid))
+
+    # Callback + Errors
+    application.add_handler(CallbackQueryHandler(callback_handler))
+    application.add_error_handler(error_handler)
+
+    application.run_polling()
+
+if __name__ == "__main__":
+    main()
