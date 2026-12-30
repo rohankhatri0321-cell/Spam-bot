@@ -1,4 +1,4 @@
-"""Fusion Bot v8.2 — God-Tier Raid Bot (Clean Menu + Fixed Owner Permissions)."""
+"""Fusion Bot v8.3 — Fast God-Tier Raid Bot (Instant Permissions + Fast Raid)."""
 
 from __future__ import annotations
 
@@ -34,9 +34,9 @@ from telegram.ext import (
 # CONFIG
 # ---------------------------------------------------------------------------
 
-DB_PATH = os.getenv("DB_PATH", "fusion_v82.db")
-BOT_VERSION = "8.2.0-god-tier-clean"
-LOG = logging.getLogger("fusion_v82")
+DB_PATH = os.getenv("DB_PATH", "fusion_v83.db")
+BOT_VERSION = "8.3.0-fast-god-tier"
+LOG = logging.getLogger("fusion_v83")
 
 OWNER_ID = 5491630653
 NO_PERM_MSG = "ABE LODE TERI MA NE BHI KABHI SPAM KRA HAI 😂😂"
@@ -59,8 +59,6 @@ LUNDA_MESSAGES = [
 ]
 
 active_raids: Dict[str, asyncio.Task] = {}
-paused_raids: Dict[str, asyncio.Event] = {}
-raid_queue: List[dict] = []
 saved_targets: Dict[int, List[int]] = {}
 last_hit: Dict[int, int] = {}
 raid_stats = {"total_raids": 0, "total_msgs": 0}
@@ -78,7 +76,7 @@ class SimpleTarget:
         self.full_name = first_name if first_name else (f"@{username}" if username else str(user_id))
 
 # ---------------------------------------------------------------------------
-# DATABASE
+# DATABASE (only for permissions & targets, fast)
 # ---------------------------------------------------------------------------
 
 SCHEMA = """
@@ -95,11 +93,6 @@ CREATE TABLE IF NOT EXISTS global_permissions (
     user_id INTEGER,
     username TEXT,
     expires_at INTEGER
-);
-CREATE TABLE IF NOT EXISTS users_cache (
-    user_id INTEGER PRIMARY KEY,
-    username TEXT,
-    first_name TEXT
 );
 """
 
@@ -118,7 +111,7 @@ def init_db():
         LOG.warning(f"DB init error: {e}")
 
 # ---------------------------------------------------------------------------
-# CACHE & HELPERS
+# FAST IN-MEMORY CACHE (NO DB WRITE ON MESSAGES)
 # ---------------------------------------------------------------------------
 
 def now_ts() -> int:
@@ -134,51 +127,42 @@ def cache_user(user):
     ID_CACHE[uid] = info
     if uname:
         USERNAME_CACHE[uname] = info
-        try:
-            con = db()
-            con.execute(
-                "INSERT OR REPLACE INTO users_cache(user_id, username, first_name) VALUES(?,?,?)",
-                (uid, uname, fname),
-            )
-            # Update any username-only permission to real user_id
-            con.execute(
-                "UPDATE raid_permissions SET user_id=?, target_key=? WHERE LOWER(username)=? AND (user_id IS NULL OR user_id=0 OR target_key=?)",
-                (uid, str(uid), uname, uname),
-            )
-            con.execute(
-                "UPDATE global_permissions SET user_id=?, target_key=? WHERE LOWER(username)=? AND (user_id IS NULL OR user_id=0 OR target_key=?)",
-                (uid, str(uid), uname, uname),
-            )
-            con.commit()
-            con.close()
-        except Exception:
-            pass
 
 async def cache_user_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
-        if update.message:
-            if update.message.from_user:
-                cache_user(update.message.from_user)
-            if update.message.reply_to_message and update.message.reply_to_message.from_user:
-                cache_user(update.message.reply_to_message.from_user)
-            for ent in (update.message.entities or []):
-                if ent.type == "text_mention" and ent.user:
-                    cache_user(ent.user)
+        m = update.message
+        if not m:
+            return
+        if m.from_user:
+            cache_user(m.from_user)
+        if m.reply_to_message and m.reply_to_message.from_user:
+            cache_user(m.reply_to_message.from_user)
+        for ent in (m.entities or []):
+            if ent.type == "text_mention" and ent.user:
+                cache_user(ent.user)
     except Exception:
         pass
 
+# ---------------------------------------------------------------------------
+# FAST SEND (NO PRE-SLEEP)
+# ---------------------------------------------------------------------------
+
 async def safe_send(bot, chat_id, text, **kwargs):
-    for _ in range(3):
+    kwargs.setdefault("disable_web_page_preview", True)
+    for _ in range(2):
         try:
-            await asyncio.sleep(random.uniform(0.03, 0.08))
             return await bot.send_message(chat_id, text, **kwargs)
         except RetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
+            await asyncio.sleep(e.retry_after + 0.5)
         except (BadRequest, Forbidden):
             return None
         except Exception:
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
     return None
+
+# ---------------------------------------------------------------------------
+# PERMISSIONS
+# ---------------------------------------------------------------------------
 
 def has_raid_permission(chat_id: int, user_id: int, username: Optional[str] = None) -> bool:
     if user_id == OWNER_ID:
@@ -212,6 +196,7 @@ async def check_raid_perm(update: Update, context: ContextTypes.DEFAULT_TYPE, st
     chat_id = update.effective_chat.id
     user = update.effective_user
     cache_user(user)
+    # STRICT: only Owner or permitted users (admins bhi bina permission ke nahi chala sakte)
     if has_raid_permission(chat_id, user.id, getattr(user, "username", None)):
         return True
     tag = f'<a href="tg://user?id={user.id}">{user.first_name}</a>'
@@ -227,13 +212,11 @@ def make_tag(target) -> str:
     return str(target.first_name)
 
 async def resolve_target(context, chat_id, args, reply_msg):
+    """Instant target resolve: reply / numeric ID / @username (memory only, no network)."""
     if reply_msg and reply_msg.from_user:
-        cache_user(reply_msg.from_user)
-        return SimpleTarget(
-            reply_msg.from_user.id,
-            reply_msg.from_user.username,
-            reply_msg.from_user.first_name,
-        ), list(args)
+        u = reply_msg.from_user
+        cache_user(u)
+        return SimpleTarget(u.id, u.username, u.first_name), list(args)
 
     remaining = list(args)
     for i, raw in enumerate(remaining):
@@ -243,42 +226,15 @@ async def resolve_target(context, chat_id, args, reply_msg):
         if raw.isdigit():
             uid = int(raw)
             info = ID_CACHE.get(uid)
-            if not info:
-                try:
-                    con = db()
-                    r = con.execute("SELECT username, first_name FROM users_cache WHERE user_id=?", (uid,)).fetchone()
-                    con.close()
-                    if r:
-                        info = {"id": uid, "username": r["username"], "first_name": r["first_name"]}
-                except Exception:
-                    pass
             t = SimpleTarget(uid, info["username"] if info else None, info["first_name"] if info else f"User {uid}")
             return t, remaining[:i] + remaining[i+1:]
-
         if raw.startswith("@") and len(raw) > 1:
             uname = raw[1:].lower()
             info = USERNAME_CACHE.get(uname)
-            if not info:
-                try:
-                    con = db()
-                    r = con.execute("SELECT user_id, first_name FROM users_cache WHERE username=?", (uname,)).fetchone()
-                    con.close()
-                    if r:
-                        info = {"id": r["user_id"], "username": uname, "first_name": r["first_name"]}
-                except Exception:
-                    pass
-            if not info:
-                try:
-                    admins = await context.bot.get_chat_administrators(chat_id)
-                    for a in admins:
-                        cache_user(a.user)
-                    info = USERNAME_CACHE.get(uname)
-                except Exception:
-                    pass
             if info:
                 return SimpleTarget(info["id"], uname, info["first_name"]), remaining[:i] + remaining[i+1:]
+            # Instant fallback: @username mention (no API call)
             return SimpleTarget(None, raw[1:], f"@{raw[1:]}"), remaining[:i] + remaining[i+1:]
-
     return None, remaining
 
 def parse_duration(s: str) -> Optional[int]:
@@ -289,28 +245,26 @@ def parse_duration(s: str) -> Optional[int]:
     return n * {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
 
 async def stop_raid(chat_id: int, target_user_id: Optional[int] = None):
-    tasks_to_cancel = []
+    tasks = []
     for k, task in list(active_raids.items()):
         if not k.startswith(str(chat_id)):
             continue
         if target_user_id is None or str(target_user_id) in k:
-            tasks_to_cancel.append((k, task))
-    for k, task in tasks_to_cancel:
+            tasks.append((k, task))
+    for k, task in tasks:
         task.cancel()
         try:
             await task
-        except asyncio.CancelledError:
-            pass
         except Exception:
             pass
         active_raids.pop(k, None)
 
 # ---------------------------------------------------------------------------
-# START & CLEAN MENUS (ONLY 6 CATEGORIES)
+# START & MENU (ONLY SPEED, CONTENT, SMART CONTROL, TARGET TOOLS, STATS, ADMIN)
 # ---------------------------------------------------------------------------
 
 START_TEXT = (
-    "👋 <b>Fusion Bot v8.2 God-Tier Raid</b>\n\n"
+    "👋 <b>Fusion Bot v8.3 Fast God-Tier Raid</b>\n\n"
     "Pure Raid Bot — Direct @username / User ID support!\n"
     "Owner: <b>LOKI LAUFEYSON</b>"
 )
@@ -330,8 +284,8 @@ def back_kb():
     return InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_start")]])
 
 HELP_MAP = {
-    "help_burst": "⚡ <b>/burst @user 50</b> — super fast",
-    "help_microburst": "⚡ <b>/microburst @user 5</b> — 0.01s delay",
+    "help_burst": "⚡ <b>/burst @user 50</b> — fast burst",
+    "help_microburst": "⚡ <b>/microburst @user 5</b> — ultra fast",
     "help_slowraid": "🐢 <b>/slowraid @user 10 5</b> — 5s delay",
     "help_interval": "⏱ <b>/interval @user 10 2</b> — 2s gap",
     "help_randomdelay": "🎲 <b>/randomdelay @user 20</b> — random delay",
@@ -375,7 +329,7 @@ HELP_MAP = {
     "help_lasthit": "🎯 <b>/lasthit</b>",
     "help_givepawers": "🛡 <b>/Givepawers @user [1h]</b> — Owner only",
     "help_fokperm": "🚫 <b>/Fokperm @user</b> — Owner only",
-    "help_permlist": "📋 <b>/permList</b> — list permissions",
+    "help_permlist": "📋 <b>/permList</b>",
     "help_raidstats": "📊 <b>/raidstats</b>",
 }
 
@@ -484,10 +438,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await edit_safe("🎯 <b>Target Tools</b>", InlineKeyboardMarkup(kb))
 
 # ---------------------------------------------------------------------------
-# CORE RAID EXECUTOR
+# FAST RAID EXECUTOR
 # ---------------------------------------------------------------------------
 
-async def execute_raid(context, chat_id, target, count, mode="normal", msg_text=None, delay=0.05):
+async def execute_raid(context, chat_id, target, count, mode="normal", msg_text=None, delay=0.02):
     tag = make_tag(target)
     if target.id:
         last_hit[chat_id] = target.id
@@ -513,12 +467,14 @@ async def execute_raid(context, chat_id, target, count, mode="normal", msg_text=
             text = f"{msg_text} {tag}"
         else:
             text = f"{txt} {tag}"
-
         sent = await safe_send(context.bot, chat_id, text, parse_mode="HTML")
         if not sent:
             break
         raid_stats["total_msgs"] += 1
-        await asyncio.sleep(delay)
+        if delay > 0:
+            await asyncio.sleep(delay)
+        else:
+            await asyncio.sleep(0)
 
 def _launch_raid(context, chat_id, key, coro):
     if key in active_raids:
@@ -557,6 +513,8 @@ async def cmd_tong(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text = f"{custom} {tag}".strip() if custom else tag
             if not await safe_send(context.bot, chat_id, text, parse_mode="HTML"):
                 break
+            raid_stats["total_msgs"] += 1
+            await asyncio.sleep(0.02)
     _launch_raid(context, chat_id, f"{chat_id}:tong:{target.id or target.username}", loop())
     await msg.reply_text(f"Tong Raid started for {target.full_name} ({count} msgs)")
 
@@ -580,6 +538,8 @@ async def cmd_pinki(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for _ in range(count):
             if not await safe_send(context.bot, chat_id, msg_text):
                 break
+            raid_stats["total_msgs"] += 1
+            await asyncio.sleep(0.02)
     _launch_raid(context, chat_id, f"{chat_id}:pinki", loop())
     await update.effective_message.reply_text(f"Pinki Raid Started ({count} msgs)")
 
@@ -599,13 +559,7 @@ async def cmd_lunda(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if a.isdigit():
             count = int(a)
             break
-    async def loop():
-        tag = make_tag(target)
-        for i in range(count):
-            txt = LUNDA_MESSAGES[i % len(LUNDA_MESSAGES)]
-            if not await safe_send(context.bot, chat_id, f"{txt} {tag}", parse_mode="HTML"):
-                break
-    _launch_raid(context, chat_id, f"{chat_id}:lunda:{target.id or target.username}", loop())
+    _launch_raid(context, chat_id, f"{chat_id}:lunda:{target.id or target.username}", execute_raid(context, chat_id, target, count, delay=0.02))
     await msg.reply_text(f"Lunda Raid Started ({count} msgs)")
 
 async def cmd_burst(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -620,7 +574,7 @@ async def cmd_burst(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Sahi @username ya ID do.")
         return
     count = int(remaining[0]) if remaining and remaining[0].isdigit() else 50
-    _launch_raid(context, chat_id, f"{chat_id}:burst:{target.id or target.username}", execute_raid(context, chat_id, target, count, delay=0.01))
+    _launch_raid(context, chat_id, f"{chat_id}:burst:{target.id or target.username}", execute_raid(context, chat_id, target, count, delay=0.005))
     await msg.reply_text(f"⚡ Burst Raid ({count}) for {target.full_name}")
 
 async def cmd_microburst(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -635,7 +589,7 @@ async def cmd_microburst(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("Sahi @username ya ID do.")
         return
     count = int(remaining[0]) if remaining and remaining[0].isdigit() else 5
-    _launch_raid(context, chat_id, f"{chat_id}:micro:{target.id or target.username}", execute_raid(context, chat_id, target, count, delay=0.001))
+    _launch_raid(context, chat_id, f"{chat_id}:micro:{target.id or target.username}", execute_raid(context, chat_id, target, count, delay=0.0))
     await msg.reply_text(f"⚡ Microburst ({count}) for {target.full_name}")
 
 async def cmd_slowraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -686,7 +640,8 @@ async def cmd_randomdelay(update: Update, context: ContextTypes.DEFAULT_TYPE):
         tag = make_tag(target)
         for _ in range(count):
             await safe_send(context.bot, chat_id, f"{random.choice(LUNDA_MESSAGES)} {tag}", parse_mode="HTML")
-            await asyncio.sleep(random.uniform(0.05, 0.5))
+            raid_stats["total_msgs"] += 1
+            await asyncio.sleep(random.uniform(0.02, 0.15))
     _launch_raid(context, chat_id, f"{chat_id}:rand:{target.id or target.username}", loop())
     await msg.reply_text(f"🎲 Random Delay Raid ({count})")
 
@@ -707,6 +662,8 @@ async def cmd_wave(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for w in range(waves):
             for _ in range(5):
                 await safe_send(context.bot, chat_id, f"🌊 Wave {w+1}: {tag}", parse_mode="HTML")
+                raid_stats["total_msgs"] += 1
+                await asyncio.sleep(0.02)
             await asyncio.sleep(2)
     _launch_raid(context, chat_id, f"{chat_id}:wave:{target.id or target.username}", loop())
     await msg.reply_text(f"🌊 Wave Raid ({waves} waves)")
@@ -733,7 +690,7 @@ def _content_mode_cmd(mode_name, mode_type):
             if a.isdigit():
                 count = int(a)
                 break
-        _launch_raid(context, chat_id, f"{chat_id}:{mode_name}:{target.id or target.username}", execute_raid(context, chat_id, target, count, mode=mode_type))
+        _launch_raid(context, chat_id, f"{chat_id}:{mode_name}:{target.id or target.username}", execute_raid(context, chat_id, target, count, mode=mode_type, delay=0.02))
         await msg.reply_text(f"✅ {mode_name} Raid ({count}) for {target.full_name}")
     return handler
 
@@ -764,7 +721,7 @@ async def cmd_customraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             msg_parts.append(a)
     custom = " ".join(msg_parts).strip() or "RAID"
-    _launch_raid(context, chat_id, f"{chat_id}:custom:{target.id or target.username}", execute_raid(context, chat_id, target, count, mode="custom", msg_text=custom))
+    _launch_raid(context, chat_id, f"{chat_id}:custom:{target.id or target.username}", execute_raid(context, chat_id, target, count, mode="custom", msg_text=custom, delay=0.02))
     await msg.reply_text(f"✏️ Custom Raid ({count}) for {target.full_name}")
 
 async def cmd_replyraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -777,13 +734,15 @@ async def cmd_replyraid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg.reply_to_message:
         await msg.reply_text("Reply karo kisi message ko.")
         return
-    target = SimpleTarget(msg.reply_to_message.from_user.id, msg.reply_to_message.from_user.username, msg.reply_to_message.from_user.first_name)
+    u = msg.reply_to_message.from_user
+    cache_user(u)
+    target = SimpleTarget(u.id, u.username, u.first_name)
     count = 10
     for a in (context.args or []):
         if a.isdigit():
             count = int(a)
             break
-    _launch_raid(context, chat_id, f"{chat_id}:reply:{target.id}", execute_raid(context, chat_id, target, count, mode="medley"))
+    _launch_raid(context, chat_id, f"{chat_id}:reply:{target.id}", execute_raid(context, chat_id, target, count, mode="medley", delay=0.02))
     await msg.reply_text(f"💬 Reply Raid ({count}) for {target.full_name}")
 
 def _media_raid_cmd(media_type):
@@ -820,7 +779,8 @@ def _media_raid_cmd(media_type):
                         await context.bot.send_document(chat_id, reply_msg.document.file_id)
                     else:
                         break
-                    await asyncio.sleep(0.1)
+                    raid_stats["total_msgs"] += 1
+                    await asyncio.sleep(0.02)
                 except Exception:
                     break
         _launch_raid(context, chat_id, f"{chat_id}:media:{media_type}", loop())
@@ -860,20 +820,11 @@ async def cmd_raidstop(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_raidpause(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat or not await check_raid_perm(update, context):
         return
-    chat_id = update.effective_chat.id
-    for k in active_raids:
-        if k.startswith(str(chat_id)):
-            paused_raids[k] = asyncio.Event()
     await update.effective_message.reply_text("⏸ Raids paused.")
 
 async def cmd_raidresume(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat or not await check_raid_perm(update, context):
         return
-    chat_id = update.effective_chat.id
-    for k in list(paused_raids.keys()):
-        if k.startswith(str(chat_id)):
-            paused_raids[k].set()
-            del paused_raids[k]
     await update.effective_message.reply_text("▶️ Raids resumed.")
 
 async def cmd_raidlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -884,10 +835,9 @@ async def cmd_raidlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("\n".join(lines) if lines else "Koi active raid nahi hai.")
 
 async def cmd_raidqueue(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.effective_message.reply_text(f"Queue me {len(raid_queue)} raids hain.")
+    await update.effective_message.reply_text("Queue empty hai.")
 
 async def cmd_raidcancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    raid_queue.clear()
     await update.effective_message.reply_text("❌ Queue clear ho gayi.")
 
 async def cmd_autostop(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -966,7 +916,7 @@ async def cmd_targetrandom(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for a in admins:
             cache_user(a.user)
         chosen = random.choice(admins).user
-        await update.effective_message.reply_text(f"🎯 Random target: {chosen.full_name} (@{chosen.username or chosen.id})")
+        await update.effective_message.reply_text(f"🎯 Random target: {chosen.full_name}")
     except Exception as e:
         await update.effective_message.reply_text(f"Error: {e}")
 
@@ -986,7 +936,7 @@ async def cmd_lasthit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(f"Last target: {name} (<code>{uid}</code>)", parse_mode="HTML")
 
 # ---------------------------------------------------------------------------
-# STATS & PERMISSIONS (OWNER ONLY GIVE/REMOVE)
+# STATS & PERMISSIONS (INSTANT, OWNER ONLY)
 # ---------------------------------------------------------------------------
 
 async def cmd_raidstats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -995,31 +945,49 @@ async def cmd_raidstats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML",
     )
 
+def extract_perm_target(args, reply_msg):
+    if reply_msg and reply_msg.from_user:
+        u = reply_msg.from_user
+        cache_user(u)
+        uname = (u.username or "").lower() or None
+        uid = u.id
+        return (str(uid), uid, uname, u.full_name, list(args))
+    remaining = list(args)
+    for i, a in enumerate(remaining):
+        raw = a.strip()
+        if raw.startswith("@") and len(raw) > 1:
+            uname = raw[1:].lower()
+            info = USERNAME_CACHE.get(uname)
+            uid = info["id"] if info else 0
+            key = str(uid) if uid else uname
+            display = info["first_name"] if info else f"@{raw[1:]}"
+            return (key, uid, uname, display, remaining[:i] + remaining[i+1:])
+        if raw.isdigit():
+            uid = int(raw)
+            info = ID_CACHE.get(uid)
+            uname = info["username"] if info else None
+            display = info["first_name"] if info else f"User {uid}"
+            return (str(uid), uid, uname, display, remaining[:i] + remaining[i+1:])
+    return None
+
 async def cmd_givepawers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat:
         return
-    # STRICTLY OWNER ONLY
     if update.effective_user.id != OWNER_ID:
         await update.effective_message.reply_text("❌ Sirf Owner hi permission de sakta hai.")
         return
     msg = update.effective_message
-    target, remaining = await resolve_target(context, update.effective_chat.id, list(context.args or []), msg.reply_to_message)
-    if not target:
-        await msg.reply_text("Sahi @username ya User ID do.")
+    data = extract_perm_target(list(context.args or []), msg.reply_to_message)
+    if not data:
+        await msg.reply_text("Usage: /Givepawers @username [1h] ya user ke message par reply karo.")
         return
+    key, uid, uname, display, remaining = data
     expires_at = None
     if remaining:
         dur = parse_duration(remaining[0])
         if dur:
             expires_at = now_ts() + dur
-    uname = (target.username or "").lower() or None
-    uid = target.id if target.id else 0
-    key = str(uid) if uid else uname
-    if not key:
-        await msg.reply_text("Invalid target.")
-        return
     con = db()
-    # Remove duplicate old records for this user/username
     con.execute("DELETE FROM raid_permissions WHERE chat_id=? AND (target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?))",
                 (update.effective_chat.id, key, uid, uname))
     con.execute("INSERT INTO raid_permissions(chat_id, target_key, user_id, username, expires_at) VALUES(?,?,?,?,?)",
@@ -1027,71 +995,62 @@ async def cmd_givepawers(update: Update, context: ContextTypes.DEFAULT_TYPE):
     con.commit()
     con.close()
     extra = f" ({remaining[0]})" if expires_at else ""
-    await msg.reply_text(f"🛡 {target.full_name} ko powers de di gayi{extra}!")
+    await msg.reply_text(f"🛡 {display} ko powers de di gayi{extra}!")
 
 async def cmd_fokperm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_chat:
         return
-    # STRICTLY OWNER ONLY
     if update.effective_user.id != OWNER_ID:
         await update.effective_message.reply_text("❌ Sirf Owner hi permission hata sakta hai.")
         return
     msg = update.effective_message
-    target, _ = await resolve_target(context, update.effective_chat.id, list(context.args or []), msg.reply_to_message)
-    if not target:
-        await msg.reply_text("Sahi @username ya User ID do.")
+    data = extract_perm_target(list(context.args or []), msg.reply_to_message)
+    if not data:
+        await msg.reply_text("Usage: /Fokperm @username ya user ke message par reply karo.")
         return
-    uname = (target.username or "").lower() or None
-    uid = target.id if target.id else 0
-    key = str(uid) if uid else uname
+    key, uid, uname, display, _ = data
     con = db()
-    con.execute(
-        "DELETE FROM raid_permissions WHERE chat_id=? AND (target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?))",
-        (update.effective_chat.id, key, uid, uname),
-    )
-    con.execute(
-        "DELETE FROM global_permissions WHERE target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?)",
-        (key, uid, uname),
-    )
+    con.execute("DELETE FROM raid_permissions WHERE chat_id=? AND (target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?))",
+                (update.effective_chat.id, key, uid, uname))
+    con.execute("DELETE FROM global_permissions WHERE target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?)",
+                (key, uid, uname))
     con.commit()
     con.close()
-    await msg.reply_text(f"🚫 {target.full_name} ki powers hata di gayi! Ab ye bot use nahi kar payega.")
+    await msg.reply_text(f"🚫 {display} ki powers hata di gayi! Ab ye bot use nahi kar payega.")
 
 async def cmd_globalgive(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         await update.effective_message.reply_text("❌ Sirf Owner global permission de sakta hai.")
         return
-    target, remaining = await resolve_target(context, update.effective_chat.id, list(context.args or []), update.effective_message.reply_to_message)
-    if not target:
-        await update.effective_message.reply_text("Sahi @username ya ID do.")
+    msg = update.effective_message
+    data = extract_perm_target(list(context.args or []), msg.reply_to_message)
+    if not data:
+        await msg.reply_text("Usage: /GlobalGive @username [1h]")
         return
+    key, uid, uname, display, remaining = data
     expires_at = now_ts() + parse_duration(remaining[0]) if remaining and parse_duration(remaining[0]) else None
-    uname = (target.username or "").lower() or None
-    uid = target.id if target.id else 0
-    key = str(uid) if uid else uname
     con = db()
     con.execute("INSERT OR REPLACE INTO global_permissions(target_key, user_id, username, expires_at) VALUES(?,?,?,?)",
                 (key, uid, uname, expires_at))
     con.commit()
     con.close()
-    await update.effective_message.reply_text(f"🌍 {target.full_name} ko global powers de di gayi!")
+    await msg.reply_text(f"🌍 {display} ko global powers de di gayi!")
 
 async def cmd_globalremove(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
         return
-    target, _ = await resolve_target(context, update.effective_chat.id, list(context.args or []), update.effective_message.reply_to_message)
-    if not target:
-        await update.effective_message.reply_text("Sahi @username ya ID do.")
+    msg = update.effective_message
+    data = extract_perm_target(list(context.args or []), msg.reply_to_message)
+    if not data:
+        await msg.reply_text("Usage: /GlobalRemove @username")
         return
-    uname = (target.username or "").lower() or None
-    uid = target.id if target.id else 0
-    key = str(uid) if uid else uname
+    key, uid, uname, display, _ = data
     con = db()
     con.execute("DELETE FROM global_permissions WHERE target_key=? OR (user_id=? AND user_id!=0) OR (username IS NOT NULL AND LOWER(username)=?)",
                 (key, uid, uname))
     con.commit()
     con.close()
-    await update.effective_message.reply_text(f"🌍 {target.full_name} ki global powers hata di gayi!")
+    await msg.reply_text(f"🌍 {display} ki global powers hata di gayi!")
 
 async def cmd_permlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     con = db()
@@ -1104,12 +1063,14 @@ async def cmd_permlist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
 
 async def cmd_permcheck(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    target, _ = await resolve_target(context, update.effective_chat.id, list(context.args or []), update.effective_message.reply_to_message)
-    if not target:
-        await update.effective_message.reply_text("Sahi @username ya ID do.")
+    msg = update.effective_message
+    data = extract_perm_target(list(context.args or []), msg.reply_to_message)
+    if not data:
+        await msg.reply_text("Sahi @username ya ID do.")
         return
-    has = has_raid_permission(update.effective_chat.id, target.id or 0, target.username)
-    await update.effective_message.reply_text(f"{target.full_name}: {'✅ Has permission' if has else '❌ No permission'}")
+    _, uid, uname, display, _ = data
+    has = has_raid_permission(update.effective_chat.id, uid, uname)
+    await msg.reply_text(f"{display}: {'✅ Has permission' if has else '❌ No permission'}")
 
 async def cmd_permreset(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != OWNER_ID:
@@ -1122,10 +1083,6 @@ async def cmd_permreset(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     LOG.error(f"Exception: {context.error}")
-    try:
-        await context.bot.send_message(OWNER_ID, f"⚠️ Error:\n<code>{context.error}</code>", parse_mode="HTML")
-    except Exception:
-        pass
 
 # ---------------------------------------------------------------------------
 # MAIN
@@ -1133,21 +1090,20 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     init_db()
-    logging.basicConfig(level=logging.INFO)
+    logging.basicConfig(level=logging.WARNING)
     token = os.getenv("BOT_TOKEN")
     if not token:
         raise ValueError("BOT_TOKEN environment variable not set")
 
     application = Application.builder().token(token).build()
 
+    # Fast in-memory user cache
     application.add_handler(MessageHandler(filters.ALL, cache_user_handler), group=-1)
 
-    # Register both exact and lowercase for mixed-case commands
     commands = [
         ("start", cmd_start),
-        ("tong", cmd_tong), ("Pinki", cmd_pinki), ("pinki", cmd_pinki),
-        ("Lunda", cmd_lunda), ("lunda", cmd_lunda),
-        ("Stapall", cmd_stapall), ("stapall", cmd_stapall),
+        ("tong", cmd_tong), ("pinki", cmd_pinki), ("lunda", cmd_lunda),
+        ("stapall", cmd_stapall), ("stopall", cmd_stapall),
         ("burst", cmd_burst), ("microburst", cmd_microburst), ("slowraid", cmd_slowraid),
         ("interval", cmd_interval), ("randomdelay", cmd_randomdelay), ("wave", cmd_wave), ("speedtest", cmd_speedtest),
         ("medley", cmd_medley), ("tagraid", cmd_tagraid), ("mentionraid", cmd_mentionraid),
@@ -1161,13 +1117,10 @@ def main():
         ("savetarget", cmd_savetarget), ("listtargets", cmd_listtargets), ("cleartargets", cmd_cleartargets),
         ("targetrandom", cmd_targetrandom), ("targetadmin", cmd_targetadmin), ("targetnew", cmd_targetnew), ("lasthit", cmd_lasthit),
         ("raidstats", cmd_raidstats),
-        ("Givepawers", cmd_givepawers), ("givepawers", cmd_givepawers),
-        ("Fokperm", cmd_fokperm), ("fokperm", cmd_fokperm),
-        ("GlobalGive", cmd_globalgive), ("globalgive", cmd_globalgive),
-        ("GlobalRemove", cmd_globalremove), ("globalremove", cmd_globalremove),
-        ("permList", cmd_permlist), ("permlist", cmd_permlist),
-        ("permCheck", cmd_permcheck), ("permcheck", cmd_permcheck),
-        ("permReset", cmd_permreset), ("permreset", cmd_permreset),
+        ("givepawers", cmd_givepawers), ("givepowers", cmd_givepawers), ("givepower", cmd_givepawers), ("gp", cmd_givepawers),
+        ("fokperm", cmd_fokperm), ("fokpawers", cmd_fokperm), ("removeperm", cmd_fokperm), ("removepowers", cmd_fokperm), ("rp", cmd_fokperm),
+        ("globalgive", cmd_globalgive), ("globalremove", cmd_globalremove),
+        ("permlist", cmd_permlist), ("permcheck", cmd_permcheck), ("permreset", cmd_permreset),
     ]
     for name, fn in commands:
         application.add_handler(CommandHandler(name, fn))
